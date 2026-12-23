@@ -1,0 +1,93 @@
+# Локальный запуск (только чат, порт публикуется на хосте):   docker compose up -d --build
+# Продакшен за nginx с SSL (nginx и certbot в профиле proxy):  docker compose --profile proxy up -d --build
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  n8n-gradio-chat:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # UID/GID пользователя на хосте: под ним контейнер пишет в ./chat_histories
+        APP_UID: ${APP_UID:-1000}
+        APP_GID: ${APP_GID:-1000}
+    container_name: n8n-gradio-chat
+    restart: unless-stopped
+    init: true
+    env_file:
+      - .env
+    # Адрес и порт на хосте задаются в .env; по умолчанию доступ только с этой машины
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${HOST_PORT:-7860}:7860"
+    # Доступ к сервисам хоста по имени host.docker.internal
+    # (например, N8N_WEBHOOK_URL=http://host.docker.internal:5678/...)
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - type: bind
+        source: ./chat_histories
+        target: /app/chat_histories
+        # Каталог создаётся на хосте заранее; иначе Docker создал бы его от root,
+        # и контейнер не смог бы писать историю
+        bind:
+          create_host_path: false
+    # Корневая файловая система только для чтения; временные файлы Gradio — в tmpfs
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+    networks:
+      - app_net
+
+  nginx:
+    # Публикуется наружу только в продакшен-схеме за nginx
+    profiles: ["proxy"]
+    image: nginx:1.27-alpine
+    container_name: n8n-gradio-nginx
+    restart: unless-stopped
+    depends_on:
+      n8n-gradio-chat:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./n8n-gradio.nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./certbot/www:/var/www/certbot:ro
+      - ./certbot/conf:/etc/letsencrypt:ro
+    # Перечитывает конфиг и обновлённые сертификаты каждые 6 часов без остановки
+    command: >-
+      /bin/sh -c 'while :; do sleep 6h & wait $${!}; nginx -s reload; done & exec nginx -g "daemon off;"'
+    logging: *default-logging
+    networks:
+      - app_net
+
+  certbot:
+    profiles: ["proxy"]
+    image: certbot/certbot:latest
+    container_name: n8n-gradio-certbot
+    restart: unless-stopped
+    depends_on:
+      - nginx
+    volumes:
+      - ./certbot/www:/var/www/certbot:rw
+      - ./certbot/conf:/etc/letsencrypt:rw
+    # Проверяет срок действия сертификата каждые 12 часов и продлевает при необходимости
+    entrypoint: >-
+      /bin/sh -c 'trap exit TERM; while :; do certbot renew --webroot -w /var/www/certbot --quiet; sleep 12h & wait $${!}; done'
+    logging: *default-logging
+    networks:
+      - app_net
+
+networks:
+  app_net:
+    driver: bridge

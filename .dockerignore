@@ -1,0 +1,38 @@
+# Секреты и локальные переменные окружения
+.env
+.env.*
+!.env.example
+
+# Данные и история диалогов
+chat_histories/
+backups/
+certbot/
+.restore-rollback-*/
+
+# Виртуальные окружения и кэш Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Git, документация и файлы хост-развёртывания
+.git/
+.gitignore
+README*.md
+*.service
+Dockerfile
+docker-compose*.yml
+.dockerignore
+nginx/
+
+# Временные файлы ОС и редакторов
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log
+*.tar.gz

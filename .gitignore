@@ -3,3 +3,9 @@ venv/
 chat_histories/
 __pycache__/
 *.pyc
+
+# Секреты вне .env: TLS-ключи certbot, архивы с копией .env и откаты restore.sh
+certbot/
+backups/
+.restore-rollback-*/
+*.tar.gz

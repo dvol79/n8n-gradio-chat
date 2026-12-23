@@ -1,0 +1,21 @@
+[Unit]
+Description=n8n Gradio Chat
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=appuser
+Group=appuser
+WorkingDirectory=/home/appuser/n8n-gradio-chat
+Environment="PATH=/home/appuser/n8n-gradio-chat/venv/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="PYTHONUNBUFFERED=1"
+EnvironmentFile=/home/appuser/n8n-gradio-chat/.env
+ExecStart=/home/appuser/n8n-gradio-chat/venv/bin/python /home/appuser/n8n-gradio-chat/app.py
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

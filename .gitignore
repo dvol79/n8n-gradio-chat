@@ -1,0 +1,5 @@
+.env
+venv/
+chat_histories/
+__pycache__/
+*.pyc

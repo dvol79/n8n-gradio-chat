@@ -8,7 +8,7 @@ import threading
 import urllib.parse
 import uuid
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 import gradio as gr
 import requests
@@ -19,7 +19,6 @@ load_dotenv()
 # ==================== Конфигурация ====================
 HISTORY_DIR = "chat_histories"
 
-RESERVED_KEYS = {"message", "session_id", "history"}
 # Роль хранится вместе с паролем, но сейчас ни на что не влияет: все вошедшие
 # пользователи имеют одинаковые возможности. Оставлена, чтобы не менять формат GRADIO_USERS
 ROLES = {"admin", "user"}
@@ -29,14 +28,44 @@ PLACEHOLDER_WEBHOOK_HOSTS = {"example.com", "your-n8n.example.com"}
 PLACEHOLDER_BEARER_TOKEN = "your-bearer-token-here"
 MIN_BEARER_TOKEN_LENGTH = 32
 
+# Сколько строк «ключ + значение» в блоке «Доп. параметры Webhook»
+EXTRA_PARAM_ROWS = 3
+
+# Поля запроса, которые приложение формирует само. В «Доп. параметрах» они игнорируются;
+# имена поля сообщения и ключа сессии агента добавляются к ним при отправке.
+# history уходит в запрос любого агента, поэтому не может быть его MESSAGE_KEY/SESSION_KEY
+FIXED_KEYS = {"history"}
+RESERVED_KEYS = {"message", "session_id"} | FIXED_KEYS
+
+# Агент в .env — переменные N8N_WEBHOOK_N_<СУФФИКС>, N — номер с 1
+ENDPOINT_VAR = re.compile(r"^N8N_WEBHOOK_(\d+)_(URL|NAME|TOKEN|MESSAGE_KEY|SESSION_KEY|PARAMS)$")
+# Имя поля JSON в запросе: как к нему обращается выражение n8n (body.session_id)
+FIELD_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
 # Сколько обращений к webhook выполняется одновременно. По умолчанию Gradio обрабатывает
-# каждое событие по одному на всех пользователей: при таймауте 120 секунд второй
-# пользователь ждёт ответа первого.
+# каждое событие по одному на всех пользователей: пока один ждёт ответа агента, второй
+# ждёт первого.
 WEBHOOK_CONCURRENCY = 10
+
+# Сколько секунд ждать ответ агента (WEBHOOK_TIMEOUT в .env). Агент с LLM отвечает
+# и дольше двух минут: чат к этому времени покажет ошибку, а n8n всё равно завершит запуск
+# и сохранит реплику в памяти агента
+DEFAULT_WEBHOOK_TIMEOUT = 120
 
 # Чтение и запись файлов истории сериализуются между потоками, пока обработчики
 # отправки работают параллельно
 HISTORY_LOCK = threading.Lock()
+
+
+class Endpoint(NamedTuple):
+    """AI-агент n8n: вебхук, токен и имена полей JSON, которые ждёт его workflow."""
+
+    name: str
+    url: str
+    token: str
+    message_key: str  # поле с текстом сообщения (в ноде AI Agent — «User Message»)
+    session_key: str  # поле с ключом сессии (в ноде Postgres Chat Memory — «Key»)
+    params: Tuple[Tuple[str, str], ...]  # начальные значения строк «Доп. параметров»
 
 
 def ensure_writable_dir(path: str) -> None:
@@ -92,44 +121,151 @@ def load_users() -> Dict[str, Dict[str, str]]:
         ) from None
 
 
-def load_webhook_config() -> Tuple[str, str]:
-    """Возвращает адрес и токен webhook, не давая запуститься со значениями-заглушками."""
-    url = (os.getenv("N8N_WEBHOOK_URL") or "").strip()
-    token = (os.getenv("N8N_BEARER_TOKEN") or "").strip()
-
+def validate_webhook_url(raw: Optional[str], label: str) -> str:
+    url = (raw or "").strip()
     try:
         parsed = urllib.parse.urlsplit(url)
         host = parsed.hostname or ""
     except ValueError:  # например, незакрытые квадратные скобки в адресе
         parsed, host = None, ""
-
-    problems: List[str] = []
     if not url or host in PLACEHOLDER_WEBHOOK_HOSTS:
-        problems.append("N8N_WEBHOOK_URL не задан или оставлен значением из .env.example")
-    elif parsed is None or parsed.scheme not in ("http", "https"):
-        problems.append("N8N_WEBHOOK_URL должен начинаться с http:// или https://")
-    elif not host:
-        problems.append("в N8N_WEBHOOK_URL не указан хост")
+        raise ValueError(f"{label} не задан или оставлен значением из .env.example")
+    if parsed is None or parsed.scheme not in ("http", "https"):
+        raise ValueError(f"{label} должен начинаться с http:// или https://")
+    if not host:
+        raise ValueError(f"в {label} не указан хост")
+    return url
+
+
+def validate_token(raw: Optional[str], label: str) -> str:
+    token = (raw or "").strip()
     if not token or token == PLACEHOLDER_BEARER_TOKEN:
-        problems.append("N8N_BEARER_TOKEN не задан или оставлен значением из .env.example")
-    if problems:
-        raise SystemExit(
-            "Ошибка в конфигурации webhook: " + "; ".join(problems) + ". "
-            "Укажите адрес (production URL, метод POST) и токен Header Auth webhook-ноды n8n "
-            "в .env рядом с app.py или в переменных окружения."
-        )
+        raise ValueError(f"{label} не задан или оставлен значением из .env.example")
     if len(token) < MIN_BEARER_TOKEN_LENGTH:
         print(
-            f"Предупреждение: N8N_BEARER_TOKEN короче {MIN_BEARER_TOKEN_LENGTH} символов — "
+            f"Предупреждение: {label} короче {MIN_BEARER_TOKEN_LENGTH} символов — "
             "используйте длинный случайный токен.",
             file=sys.stderr,
         )
-    return url, token
+    return token
+
+
+def validate_field_key(raw: Optional[str], label: str) -> str:
+    key = (raw or "").strip()
+    if not FIELD_KEY.fullmatch(key):
+        raise ValueError(f"{label} = «{key}» — ожидается имя поля из латинских букв, цифр и знака _")
+    return key
+
+
+def webhook_slug(url: str) -> str:
+    """Короткое имя агента по адресу вебхука: последний сегмент пути (…/webhook/car-assistant → car-assistant)."""
+    parsed = urllib.parse.urlsplit(url)
+    segment = parsed.path.rstrip("/").rsplit("/", 1)[-1] or parsed.netloc
+    return re.sub(r"[^A-Za-z0-9_-]", "_", segment)[:64]
+
+
+def parse_endpoint_params(raw: Optional[str], label: str, reserved: Set[str]) -> Tuple[Tuple[str, str], ...]:
+    """Разбирает N8N_WEBHOOK_N_PARAMS: пары «ключ=значение» через запятую.
+
+    Значение может быть пустым: тогда в строке «Доп. параметров» заполнен только ключ,
+    а значение вводит пользователь.
+    """
+    if not (raw or "").strip():
+        return ()
+    pairs: Dict[str, str] = {}
+    for entry in raw.split(","):
+        key, _, value = entry.strip().partition("=")
+        if not FIELD_KEY.fullmatch(key):
+            raise ValueError(f"{label}: «{entry.strip()}» — ожидается пара ключ=значение")
+        if key in reserved or key in pairs:
+            raise ValueError(f"{label}: ключ «{key}» повторяется или совпадает с полем, которое формирует приложение")
+        pairs[key] = value.strip()
+    if len(pairs) > EXTRA_PARAM_ROWS:
+        raise ValueError(f"{label}: не больше {EXTRA_PARAM_ROWS} пар — столько строк в блоке «Доп. параметры»")
+    return tuple(pairs.items())
+
+
+def parse_endpoint(number: int, values: Dict[str, str], common_token: str) -> Endpoint:
+    prefix = f"N8N_WEBHOOK_{number}_"
+    url = validate_webhook_url(values.get("URL"), prefix + "URL")
+    name = (values.get("NAME") or "").strip() or webhook_slug(url)
+    token = validate_token(
+        (values.get("TOKEN") or "").strip() or common_token,
+        f"токен агента «{name}» ({prefix}TOKEN, иначе N8N_BEARER_TOKEN)",
+    )
+    message_key = validate_field_key(values.get("MESSAGE_KEY") or "message", prefix + "MESSAGE_KEY")
+    session_key = validate_field_key(values.get("SESSION_KEY") or "session_id", prefix + "SESSION_KEY")
+    if message_key == session_key or message_key in FIXED_KEYS or session_key in FIXED_KEYS:
+        raise ValueError(
+            f"{prefix}MESSAGE_KEY и {prefix}SESSION_KEY должны различаться "
+            f"и не совпадать с полем {', '.join(sorted(FIXED_KEYS))}"
+        )
+    params = parse_endpoint_params(values.get("PARAMS"), prefix + "PARAMS", RESERVED_KEYS | {message_key, session_key})
+    return Endpoint(name, url, token, message_key, session_key, params)
+
+
+def load_endpoints() -> List[Endpoint]:
+    """Читает агентов N8N_WEBHOOK_N_*; порядок номеров — порядок в списке чата."""
+    common_token = (os.getenv("N8N_BEARER_TOKEN") or "").strip()
+    declared: Dict[int, Dict[str, str]] = {}
+    for name, value in os.environ.items():
+        match = ENDPOINT_VAR.match(name)
+        if match:
+            declared.setdefault(int(match.group(1)), {})[match.group(2)] = value
+
+    if not declared:
+        raise ValueError("не задан ни один агент (N8N_WEBHOOK_1_URL)")
+
+    numbers = sorted(declared)
+    if numbers != list(range(1, len(numbers) + 1)):
+        raise ValueError("номера агентов должны идти подряд с 1 (заданы: " + ", ".join(map(str, numbers)) + ")")
+
+    endpoints, problems = [], []
+    for number in numbers:
+        try:
+            endpoints.append(parse_endpoint(number, declared[number], common_token))
+        except ValueError as e:
+            problems.append(str(e))
+    seen: Dict[str, str] = {}
+    for endpoint in endpoints:
+        if endpoint.url in seen:
+            problems.append(f"у агентов «{seen[endpoint.url]}» и «{endpoint.name}» один адрес вебхука")
+        seen[endpoint.url] = endpoint.name
+    if problems:
+        raise ValueError("; ".join(problems))
+    return endpoints
+
+
+def load_webhook_config() -> List[Endpoint]:
+    """Возвращает список агентов, не давая запуститься со значениями-заглушками."""
+    try:
+        return load_endpoints()
+    except ValueError as e:
+        raise SystemExit(
+            "Ошибка в конфигурации webhook: " + str(e) + ". "
+            "Укажите агентов n8n (N8N_WEBHOOK_N_NAME и N8N_WEBHOOK_N_URL — production URL, метод POST) "
+            "и токен Header Auth их webhook-нод (N8N_BEARER_TOKEN либо N8N_WEBHOOK_N_TOKEN) "
+            "в .env рядом с app.py или в переменных окружения."
+        ) from None
+
+
+def load_webhook_timeout() -> int:
+    raw = (os.getenv("WEBHOOK_TIMEOUT") or "").strip()
+    if not raw:
+        return DEFAULT_WEBHOOK_TIMEOUT
+    if not raw.isdigit() or int(raw) <= 0:
+        raise SystemExit(
+            f"Ошибка в конфигурации webhook: WEBHOOK_TIMEOUT = «{raw}» — ожидается целое число секунд. "
+            "Значение задаётся в .env рядом с app.py или в переменных окружения."
+        )
+    return int(raw)
 
 
 ensure_writable_dir(HISTORY_DIR)
 USERS = load_users()
-WEBHOOK_URL, BEARER_TOKEN = load_webhook_config()
+ENDPOINTS = load_webhook_config()
+DEFAULT_ENDPOINT = ENDPOINTS[0]
+WEBHOOK_TIMEOUT = load_webhook_timeout()
 
 
 # ==================== Управление историей ====================
@@ -176,15 +312,59 @@ def new_chat_id() -> str:
     return str(uuid.uuid4())[:8]
 
 
-def create_empty_chat(cid: str) -> Dict[str, Any]:
+def create_empty_chat(cid: str, endpoint: Endpoint) -> Dict[str, Any]:
     return {
         "title": f"Диалог {cid}",
         "messages": [],
         "created": datetime.now().isoformat(),
+        # С каким агентом ведётся диалог: при открытии диалога выбирается тот же агент
+        "agent": endpoint.url,
+        # «Доп. параметры» последнего сообщения появляются после первой отправки
     }
 
 
+def find_endpoint(url: Optional[str]) -> Optional[Endpoint]:
+    for endpoint in ENDPOINTS:
+        if endpoint.url == (url or "").strip():
+            return endpoint
+    return None
+
+
+def chat_endpoint(chat: Dict[str, Any]) -> Endpoint:
+    """Агент диалога; если он больше не настроен — агент по умолчанию."""
+    return find_endpoint(chat.get("agent")) or DEFAULT_ENDPOINT
+
+
+def chat_params(chat: Dict[str, Any], endpoint: Endpoint) -> Dict[str, str]:
+    """Строки «Доп. параметров» диалога: последние отправленные, иначе начальные значения агента."""
+    params = chat.get("params")
+    if isinstance(params, dict):
+        return {str(key): str(value) for key, value in params.items()}
+    return dict(endpoint.params)
+
+
+def chat_choices(histories: Dict[str, Dict[str, Any]]) -> List[Tuple[str, str]]:
+    """Варианты списка диалогов: подпись с агентом и id диалога."""
+    return [(f"{chat_endpoint(chat).name} · {cid}", cid) for cid, chat in histories.items()]
+
+
+def fill_param_rows(params: Dict[str, str]) -> List[str]:
+    """Значения полей строк «Доп. параметров»: параметры по порядку, остальные строки пустые."""
+    values = list(params.items())[:EXTRA_PARAM_ROWS] + [("", "")] * EXTRA_PARAM_ROWS
+    return [part for pair in values[:EXTRA_PARAM_ROWS] for part in pair]
+
+
 # ==================== Вызов webhook ====================
+def build_session_id(endpoint: Endpoint, username: str, chat_id: str) -> str:
+    """Ключ сессии для n8n: один диалог с одним агентом — одна нить памяти.
+
+    Агенты стека хранят память в одной таблице n8n_chat_histories, поэтому в ключ входят
+    агент, пользователь и диалог. Ключ привязан к диалогу, а не к загрузке страницы:
+    пока открыт тот же диалог, агент в n8n помнит его контекст.
+    """
+    return f"{webhook_slug(endpoint.url)}:{username[:64]}:{chat_id}"
+
+
 def normalize_history(history: Optional[List[Dict[str, Any]]]) -> List[Dict[str, str]]:
     """Приводит историю к виду [{"role": ..., "content": "<строка>"}].
 
@@ -221,6 +401,7 @@ def extract_reply_text(data: Any) -> str:
 
 
 def call_webhook(
+    endpoint: Endpoint,
     message: str,
     session_id: str,
     extra_params: Dict[str, Any],
@@ -228,16 +409,16 @@ def call_webhook(
 ) -> str:
     payload = {
         **extra_params,
-        "message": message,
-        "session_id": session_id,
+        endpoint.message_key: message,
+        endpoint.session_key: session_id,
         "history": history,
     }
     headers = {
-        "Authorization": f"Bearer {BEARER_TOKEN}",
+        "Authorization": f"Bearer {endpoint.token}",
         "Content-Type": "application/json",
     }
     try:
-        resp = requests.post(WEBHOOK_URL, json=payload, headers=headers, timeout=120)
+        resp = requests.post(endpoint.url, json=payload, headers=headers, timeout=WEBHOOK_TIMEOUT)
         resp.raise_for_status()
         if not resp.text.strip():
             return "⚠️ Webhook вернул пустой ответ"
@@ -246,67 +427,50 @@ def call_webhook(
         except ValueError:
             return resp.text
         return extract_reply_text(data)
+    except requests.exceptions.Timeout:
+        return (
+            f"⚠️ Превышено время ожидания ответа ({WEBHOOK_TIMEOUT} с). Если запуск в n8n завершился, "
+            "агент запомнил это сообщение; его ответ — в Executions n8n."
+        )
     except requests.exceptions.RequestException as e:
         return f"⚠️ Ошибка запроса: {e}"
 
 
-# ==================== Динамические параметры ====================
-def update_param_state(
-    state: Optional[Dict[str, Dict[str, str]]],
-    row_id: int,
-    key_val: Optional[str],
-    val_val: Optional[str],
-) -> Dict[str, Dict[str, str]]:
-    new_state = dict(state) if state else {}
-    new_state[str(row_id)] = {
-        "key": (key_val or "").strip(),
-        "value": (val_val or "").strip(),
-    }
-    return new_state
-
-
-def remove_param_row(
-    row_ids: Optional[List[int]],
-    state: Optional[Dict[str, Dict[str, str]]],
-    row_id: int,
-) -> Tuple[List[int], Dict[str, Dict[str, str]]]:
-    updated_ids = [rid for rid in (row_ids or []) if rid != row_id]
-    updated_state = dict(state) if state else {}
-    updated_state.pop(str(row_id), None)
-    return updated_ids, updated_state
-
-
 def collect_extra_params(
-    row_ids: Optional[List[int]],
-    state: Optional[Dict[str, Dict[str, str]]],
+    rows: List[Tuple[Optional[str], Optional[str]]],
+    endpoint: Endpoint,
 ) -> Tuple[Dict[str, str], List[str]]:
+    """Возвращает параметры строк «Доп. параметров» и причины, по которым строка не отправлена.
+
+    Строка уходит в запрос, только если заполнены и ключ, и значение. Ключ не может
+    совпадать с полями, которые приложение формирует само.
+    """
     params: Dict[str, str] = {}
-    ignored: List[str] = []
-    state_map = state or {}
-    for rid in (row_ids or []):
-        row = state_map.get(str(rid))
-        if not row:
+    skipped: List[str] = []
+    reserved = RESERVED_KEYS | {endpoint.message_key, endpoint.session_key}
+    for key_raw, value_raw in rows:
+        key, value = (key_raw or "").strip(), (value_raw or "").strip()
+        if not key and not value:
             continue
-        key = row.get("key", "").strip()
-        if not key:
-            continue
-        if key in RESERVED_KEYS:
-            ignored.append(key)
-            continue
-        params[key] = row.get("value", "")
-    return params, ignored
+        if not key or not value:
+            skipped.append(f"«{key or value}» — {'не заполнен ключ' if not key else 'не заполнено значение'}")
+        elif key in reserved:
+            skipped.append(f"«{key}» — системное поле")
+        else:
+            if key in params:
+                skipped.append(f"«{key}» — ключ повторяется, отправлено последнее значение")
+            params[key] = value
+    return params, skipped
 
 
 # ==================== Основное приложение ====================
 with gr.Blocks(title="n8n Chat") as demo:
     current_user = gr.State("anonymous")
-    current_session_id = gr.State("")
     current_chat_id = gr.State("")
-    param_row_ids_state = gr.State([])
-    next_param_id_state = gr.State(0)
-    extra_params_state = gr.State({})
+    # Вебхук агента, с которым ведётся текущий диалог
+    current_agent = gr.State(DEFAULT_ENDPOINT.url)
 
-    gr.Markdown("## 💬 Чат с n8n Webhook")
+    gr.Markdown("## 💬 Чат с AI-агентами n8n")
 
     with gr.Row():
         with gr.Column(scale=1):
@@ -324,6 +488,13 @@ with gr.Blocks(title="n8n Chat") as demo:
             status_box = gr.Textbox(label="Статус", interactive=False, value="Готово")
 
         with gr.Column(scale=3):
+            agent_dropdown = gr.Dropdown(
+                label="🤖 AI-агент",
+                info="У каждого агента — своя память диалога в n8n. Другой агент начинает новый диалог.",
+                choices=[(endpoint.name, endpoint.url) for endpoint in ENDPOINTS],
+                value=DEFAULT_ENDPOINT.url,
+                interactive=True,
+            )
             # В Gradio 6 остался только формат «messages», а тема задаётся в launch()
             chatbot = gr.Chatbot(
                 label="Диалог",
@@ -332,66 +503,17 @@ with gr.Blocks(title="n8n Chat") as demo:
                 feedback_options=None,
             )
 
-            with gr.Accordion("⚙️ Доп. параметры Webhook (динамически)", open=False):
-                btn_add_param = gr.Button("➕ Добавить параметр", size="sm")
-
-                # Значения строк берутся из состояния сессии, переданного параметром:
-                # у самого State внутри render доступно только начальное значение
-                @gr.render(inputs=[param_row_ids_state, extra_params_state])
-                def _render_params(row_ids: List[int], params_state: Dict[str, Dict[str, str]]):
-                    for pos, rid in enumerate(row_ids or [], start=1):
-                        saved = (params_state or {}).get(str(rid), {})
-                        with gr.Row(key=f"param_row_{rid}"):
-                            k = gr.Textbox(
-                                label=f"Ключ {pos}",
-                                placeholder="например: language",
-                                value=saved.get("key", ""),
-                                key=f"param_key_{rid}",
-                                scale=3,
-                            )
-                            v = gr.Textbox(
-                                label=f"Значение {pos}",
-                                placeholder="например: ru",
-                                value=saved.get("value", ""),
-                                key=f"param_val_{rid}",
-                                scale=3,
-                            )
-                            btn_rm = gr.Button(
-                                "✖",
-                                size="sm",
-                                variant="stop",
-                                key=f"param_del_{rid}",
-                                scale=1,
-                            )
-
-                            def _make_change_handler(target_id: int):
-                                def _handler(state, k_val, v_val):
-                                    return update_param_state(state, target_id, k_val, v_val)
-
-                                return _handler
-
-                            def _make_delete_handler(target_id: int):
-                                def _handler(ids, state):
-                                    return remove_param_row(ids, state, target_id)
-
-                                return _handler
-
-                            change_handler = _make_change_handler(rid)
-                            k.change(
-                                change_handler,
-                                inputs=[extra_params_state, k, v],
-                                outputs=[extra_params_state],
-                            )
-                            v.change(
-                                change_handler,
-                                inputs=[extra_params_state, k, v],
-                                outputs=[extra_params_state],
-                            )
-                            btn_rm.click(
-                                _make_delete_handler(rid),
-                                inputs=[param_row_ids_state, extra_params_state],
-                                outputs=[param_row_ids_state, extra_params_state],
-                            )
+            with gr.Accordion("⚙️ Доп. параметры Webhook", open=False):
+                gr.Markdown("Параметры уходят в JSON запроса, если заполнены и ключ, и значение.")
+                PARAM_COMPONENTS: List[gr.components.Component] = []
+                for pos in range(1, EXTRA_PARAM_ROWS + 1):
+                    with gr.Row():
+                        PARAM_COMPONENTS.append(
+                            gr.Textbox(label=f"Ключ {pos}", placeholder="например: city", scale=3)
+                        )
+                        PARAM_COMPONENTS.append(
+                            gr.Textbox(label=f"Значение {pos}", placeholder="например: 29", scale=3)
+                        )
 
             msg_input = gr.Textbox(
                 label="Сообщение",
@@ -402,106 +524,137 @@ with gr.Blocks(title="n8n Chat") as demo:
                 btn_send = gr.Button("📤 Отправить", variant="primary")
                 btn_clear = gr.Button("🧹 Очистить отображение")
 
+    # Выходы обработчиков, которые делают текущим другой диалог: всё, что зависит от диалога
+    OPEN_OUTPUTS = [current_chat_id, current_agent, chatbot, chat_dropdown, agent_dropdown, *PARAM_COMPONENTS, status_box]
+
     # ==================== Обработчики событий ====================
-    def on_load(request: gr.Request):
-        username = safe_username(getattr(request, "username", None))
-        session_id = str(uuid.uuid4())
-        with HISTORY_LOCK:
-            histories = load_all_histories(username)
-            chat_list = list(histories.keys())
-            if not chat_list:
-                cid = new_chat_id()
-                histories[cid] = create_empty_chat(cid)
-                save_all_histories(username, histories)
-                chat_list = [cid]
-        current_cid = chat_list[0]
-        initial_msgs = histories.get(current_cid, {}).get("messages", [])
+    def nothing_changed(current_cid: str, status: str):
+        """Оставить всё как есть, кроме статуса."""
+        return (current_cid, *([gr.update()] * (len(OPEN_OUTPUTS) - 2)), status)
+
+    def open_dialog(cid: str, histories: Dict[str, Dict[str, Any]], status: str):
+        """Выход для обработчиков, которые делают текущим диалог cid: его агент и «Доп. параметры»."""
+        chat = histories.get(cid, {})
+        endpoint = chat_endpoint(chat)
         return (
-            username,
-            session_id,
-            current_cid,
-            initial_msgs,
-            gr.Dropdown(choices=chat_list, value=current_cid),
-            f"Сессия инициализирована · user={username} · session_id={session_id[:8]}...",
+            cid,
+            endpoint.url,
+            chat.get("messages", []),
+            gr.update(choices=chat_choices(histories), value=cid),
+            gr.update(value=endpoint.url),
+            *fill_param_rows(chat_params(chat, endpoint)),
+            status,
         )
 
-    def on_new_chat(username: str):
+    def on_load(request: gr.Request):
+        username = safe_username(getattr(request, "username", None))
+        with HISTORY_LOCK:
+            histories = load_all_histories(username)
+            if not histories:
+                cid = new_chat_id()
+                histories[cid] = create_empty_chat(cid, DEFAULT_ENDPOINT)
+                save_all_histories(username, histories)
+        current_cid = next(iter(histories))
+        endpoint = chat_endpoint(histories[current_cid])
+        session_id = build_session_id(endpoint, username, current_cid)
+        return (
+            username,
+            *open_dialog(current_cid, histories, f"Готово · агент: {endpoint.name} · user={username} · session_id: {session_id}"),
+        )
+
+    def on_new_chat(username: str, agent_url: Optional[str]):
+        endpoint = find_endpoint(agent_url) or DEFAULT_ENDPOINT
         user = safe_username(username)
         cid = new_chat_id()
         with HISTORY_LOCK:
             histories = load_all_histories(user)
-            histories[cid] = create_empty_chat(cid)
+            histories[cid] = create_empty_chat(cid, endpoint)
             save_all_histories(user, histories)
-        return (
-            cid,
-            [],
-            gr.Dropdown(choices=list(histories.keys()), value=cid),
-            f"Создан новый диалог: {cid}",
-        )
+        return open_dialog(cid, histories, f"Создан новый диалог с агентом «{endpoint.name}»: {cid}")
+
+    def on_agent_change(agent_url: Optional[str], username: str, current_cid: Optional[str], current_agent: str):
+        """Выбор агента: пустой текущий диалог переходит к нему, иначе начинается новый диалог."""
+        endpoint = find_endpoint(agent_url)
+        if endpoint is None:
+            # Список очищен: показываем в нём агента текущего диалога
+            return (
+                current_cid,
+                gr.update(),
+                gr.update(),
+                gr.update(),
+                gr.update(value=current_agent or DEFAULT_ENDPOINT.url),
+                *([gr.update()] * len(PARAM_COMPONENTS)),
+                "Агент не выбран",
+            )
+        user = safe_username(username)
+        with HISTORY_LOCK:
+            histories = load_all_histories(user)
+            chat = histories.get(current_cid or "")
+            if chat is None:
+                # Текущего диалога нет (например, его удалили из другой вкладки)
+                cid = new_chat_id()
+                histories[cid] = create_empty_chat(cid, endpoint)
+                status = f"Создан новый диалог с агентом «{endpoint.name}»: {cid}"
+            elif not chat.get("messages"):
+                # Пустой диалог не плодим копиями: он просто переходит к выбранному агенту
+                cid = current_cid
+                chat["agent"] = endpoint.url
+                chat.pop("params", None)
+                status = f"Диалог {cid} теперь с агентом «{endpoint.name}»"
+            else:
+                cid = new_chat_id()
+                histories[cid] = create_empty_chat(cid, endpoint)
+                status = f"Создан новый диалог с агентом «{endpoint.name}»: {cid}"
+            save_all_histories(user, histories)
+        return open_dialog(cid, histories, status)
 
     def on_load_chat(username: str, selected_cid: Optional[str], current_cid: Optional[str]):
         if not selected_cid:
-            return current_cid, gr.update(), "Диалог не выбран"
-        histories = load_all_histories(username)
+            return nothing_changed(current_cid, "Диалог не выбран")
+        histories = load_all_histories(safe_username(username))
         if selected_cid not in histories:
-            return current_cid, gr.update(), "Диалог не найден"
+            return nothing_changed(current_cid, "Диалог не найден")
         msgs = histories[selected_cid].get("messages", [])
-        return selected_cid, msgs, f"Загружен: {selected_cid} · {len(msgs)} сообщений"
+        return open_dialog(selected_cid, histories, f"Загружен: {selected_cid} · {len(msgs)} сообщений")
 
     def on_delete_chat(username: str, selected_cid: Optional[str], current_cid: Optional[str]):
         if not selected_cid:
-            return gr.update(), gr.update(), current_cid, "Нечего удалять"
+            return (*([gr.update()] * (len(OPEN_OUTPUTS) - 1)), "Нечего удалять")
         user = safe_username(username)
         with HISTORY_LOCK:
             histories = load_all_histories(user)
             if selected_cid not in histories:
-                return gr.update(), gr.update(), current_cid, "Диалог не найден"
+                return nothing_changed(current_cid, "Диалог не найден")
             del histories[selected_cid]
             remaining = list(histories.keys())
-            if remaining:
-                new_cid = remaining[0]
-            else:
-                new_cid = new_chat_id()
-                histories[new_cid] = create_empty_chat(new_cid)
-                remaining = [new_cid]
+            new_cid = remaining[0] if remaining else new_chat_id()
+            histories.setdefault(new_cid, create_empty_chat(new_cid, DEFAULT_ENDPOINT))
             save_all_histories(user, histories)
-        new_msgs = histories.get(new_cid, {}).get("messages", [])
-        return (
-            gr.Dropdown(choices=remaining, value=new_cid),
-            new_msgs,
-            new_cid,
-            f"Удалён {selected_cid}. Текущий диалог: {new_cid}",
-        )
-
-    def on_add_param(
-        row_ids: Optional[List[int]],
-        next_id: Optional[int],
-    ) -> Tuple[List[int], int]:
-        rid = next_id or 0
-        updated_ids = list(row_ids or []) + [rid]
-        return updated_ids, rid + 1
+        return open_dialog(new_cid, histories, f"Удалён {selected_cid}. Текущий диалог: {new_cid}")
 
     def on_send(
         message: str,
         history: Optional[List[Dict[str, Any]]],
         username: Optional[str],
-        session_id: Optional[str],
         chat_id: Optional[str],
-        row_ids: Optional[List[int]],
-        extra_params_state_val: Optional[Dict[str, Dict[str, str]]],
+        agent_url: Optional[str],
+        *param_values: Optional[str],
     ):
         text = (message or "").strip()
         if not text:
-            return "", history or [], gr.update(), "Введите сообщение"
+            return "", history or [], gr.update(), gr.update(), "Введите сообщение"
 
         user = safe_username(username)
-        sid = session_id or str(uuid.uuid4())
         cid = chat_id or new_chat_id()
+        endpoint = find_endpoint(agent_url) or DEFAULT_ENDPOINT
 
-        extra_params, ignored_keys = collect_extra_params(row_ids, extra_params_state_val)
+        extra_params, skipped = collect_extra_params(
+            list(zip(param_values[0::2], param_values[1::2])), endpoint
+        )
         webhook_history = normalize_history(history)
+        session_id = build_session_id(endpoint, user, cid)
 
-        reply = call_webhook(text, sid, extra_params, webhook_history)
+        reply = call_webhook(endpoint, text, session_id, extra_params, webhook_history)
 
         new_pair = [
             {"role": "user", "content": text},
@@ -510,81 +663,73 @@ with gr.Blocks(title="n8n Chat") as demo:
         with HISTORY_LOCK:
             histories = load_all_histories(user)
             if cid not in histories:
-                histories[cid] = create_empty_chat(cid)
+                histories[cid] = create_empty_chat(cid, endpoint)
             # Дописываем к сохранённой истории, а не заменяем её тем, что было на экране:
             # после «Очистить отображение» или отправки из другой вкладки старые сообщения не теряются
             stored = histories[cid].get("messages", [])
             histories[cid]["messages"] = (stored if isinstance(stored, list) else []) + new_pair
+            # Агент и параметры запоминаются: при открытии диалога выбираются они же,
+            # и агент получает тот же ключ сессии и тот же контекст
+            histories[cid]["agent"] = endpoint.url
+            histories[cid]["params"] = extra_params
             save_all_histories(user, histories)
 
-        status = "Отправлено"
-        if ignored_keys:
-            status += f" (пропущены системные ключи: {', '.join(ignored_keys)})"
+        status = f"Отправлено · агент: {endpoint.name} · session_id: {session_id}"
+        if skipped:
+            status += " (не отправлены: " + "; ".join(skipped) + ")"
 
         return (
             "",
             webhook_history + new_pair,
-            gr.update(choices=list(histories.keys()), value=cid),
+            gr.update(choices=chat_choices(histories), value=cid),
+            gr.update(value=endpoint.url),
             status,
         )
 
     def on_clear():
-        return [], "Отображение очищено (история остаётся в списке слева)"
+        return [], "Отображение очищено (история остаётся в списке слева, память агента в n8n — тоже)"
 
     # ==================== Привязка событий ====================
     demo.load(
         on_load,
         inputs=[],
-        outputs=[current_user, current_session_id, current_chat_id, chatbot, chat_dropdown, status_box],
+        outputs=[current_user, *OPEN_OUTPUTS],
     )
     btn_new.click(
         on_new_chat,
-        inputs=[current_user],
-        outputs=[current_chat_id, chatbot, chat_dropdown, status_box],
+        inputs=[current_user, current_agent],
+        outputs=OPEN_OUTPUTS,
+    )
+    # Обновление списка агента из обработчиков событие не вызывает — только выбор пользователем
+    agent_dropdown.change(
+        on_agent_change,
+        inputs=[agent_dropdown, current_user, current_chat_id, current_agent],
+        outputs=OPEN_OUTPUTS,
     )
     btn_load.click(
         on_load_chat,
         inputs=[current_user, chat_dropdown, current_chat_id],
-        outputs=[current_chat_id, chatbot, status_box],
+        outputs=OPEN_OUTPUTS,
     )
     btn_delete.click(
         on_delete_chat,
         inputs=[current_user, chat_dropdown, current_chat_id],
-        outputs=[chat_dropdown, chatbot, current_chat_id, status_box],
-    )
-    btn_add_param.click(
-        on_add_param,
-        inputs=[param_row_ids_state, next_param_id_state],
-        outputs=[param_row_ids_state, next_param_id_state],
+        outputs=OPEN_OUTPUTS,
     )
     # Разные пользователи не ждут друг друга: события отправки делят общий лимит
     send_kwargs = {"concurrency_id": "webhook", "concurrency_limit": WEBHOOK_CONCURRENCY}
+    send_inputs = [msg_input, chatbot, current_user, current_chat_id, current_agent, *PARAM_COMPONENTS]
+    send_outputs = [msg_input, chatbot, chat_dropdown, agent_dropdown, status_box]
     btn_send.click(
         on_send,
-        inputs=[
-            msg_input,
-            chatbot,
-            current_user,
-            current_session_id,
-            current_chat_id,
-            param_row_ids_state,
-            extra_params_state,
-        ],
-        outputs=[msg_input, chatbot, chat_dropdown, status_box],
+        inputs=send_inputs,
+        outputs=send_outputs,
         **send_kwargs,
     )
     msg_input.submit(
         on_send,
-        inputs=[
-            msg_input,
-            chatbot,
-            current_user,
-            current_session_id,
-            current_chat_id,
-            param_row_ids_state,
-            extra_params_state,
-        ],
-        outputs=[msg_input, chatbot, chat_dropdown, status_box],
+        inputs=send_inputs,
+        outputs=send_outputs,
         **send_kwargs,
     )
     btn_clear.click(on_clear, outputs=[chatbot, status_box])
@@ -592,6 +737,7 @@ with gr.Blocks(title="n8n Chat") as demo:
 
 if __name__ == "__main__":
     print("Пользователи:", ", ".join(f"{login} ({info['role']})" for login, info in USERS.items()))
+    print("Агенты:", "; ".join(f"{e.name} → {e.url} [{e.message_key}/{e.session_key}]" for e in ENDPOINTS))
     demo.launch(
         auth=[(login, info["password"]) for login, info in USERS.items()],
         auth_message="Войдите, чтобы использовать чат с n8n",

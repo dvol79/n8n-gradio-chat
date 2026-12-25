@@ -25,7 +25,7 @@ services:
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${HOST_PORT:-7860}:7860"
     # Доступ к сервисам хоста по имени host.docker.internal
-    # (например, N8N_WEBHOOK_URL=http://host.docker.internal:5678/...)
+    # (например, N8N_WEBHOOK_1_URL=http://host.docker.internal:5678/...)
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

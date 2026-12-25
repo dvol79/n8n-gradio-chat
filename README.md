@@ -413,7 +413,7 @@ git push -u origin main
 
 ```bash
 chmod +x backup.sh restore.sh
-sudo ./backup.sh
+./backup.sh
 ```
 
 Архив сохранится в `backups/n8n-gradio-docker-ГГГГ-ММ-ДД_ЧЧ-ММ-СС.tar.gz` с правами `umask 077`, пройдёт проверку целостности `tar -tzf`, а копии старше `14` дней будут автоматически удалены. При запуске от `root` скрипт гарантированно читает приватные ключи внутри `certbot/conf`.
@@ -439,7 +439,7 @@ sudo crontab -e
 Передайте путь к нужному архиву в `restore.sh`:
 
 ```bash
-sudo ./restore.sh backups/n8n-gradio-docker-2026-12-23_03-00-01.tar.gz
+./restore.sh backups/n8n-gradio-docker-2026-12-23_03-00-01.tar.gz
 ```
 
 Что делает `restore.sh`:
